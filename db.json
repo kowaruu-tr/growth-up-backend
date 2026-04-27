@@ -1,0 +1,60 @@
+{
+  "users": [
+    {
+      "id": "e54d1302-a318-44e3-afa1-0c440b67639e",
+      "email": "kowaru@growthup.dev",
+      "password": "$2a$10$otz0mlrmsQyo6qm.6Rqf7OmfYwQbrxyLOT14FXyf0EvxGjJDu.fZW",
+      "name": "kowaru",
+      "age": 20,
+      "weight": 81,
+      "height": 180,
+      "goal": "kas",
+      "class": "Berserker",
+      "profXP": 0,
+      "muscleXP": {
+        "chest": 0,
+        "back": 0,
+        "shoulders": 0,
+        "biceps": 0,
+        "triceps": 0,
+        "legs": 0,
+        "abs": 0,
+        "forearms": 0
+      },
+      "streak": 0,
+      "lastWorkoutDate": null,
+      "prRecords": {},
+      "unlockedAchievements": [],
+      "activeTitle": "",
+      "isPremium": true,
+      "premiumExpiry": "2099-12-31T00:00:00.000Z",
+      "isDev": true,
+      "createdAt": "2026-04-27T02:24:34.499Z"
+    }
+  ],
+  "workouts": [],
+  "food_logs": [],
+  "boss_events": [
+    {
+      "id": "7ae2edad-4290-40f7-9166-247591fe7c5d",
+      "bossId": "deo",
+      "name": "Deo",
+      "desc": "Zamanın ötesinde var olan. Seni durdurmaya geldi.",
+      "maxHP": 14000,
+      "currentHP": 14000,
+      "tier": 3,
+      "weak": "chest",
+      "color": "#FBBF24",
+      "special": "Son 1 saatte hasar %50 azalır!",
+      "xpReward": 350,
+      "titleReward": "Zaman Yürüyeni",
+      "startsAt": "2026-04-27T02:26:33.412Z",
+      "endsAt": "2026-04-27T08:26:33.412Z",
+      "participants": 0,
+      "isDefeated": false,
+      "defeatedAt": null
+    }
+  ],
+  "boss_damage_logs": [],
+  "achievements_log": []
+}
