@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════
-// GROWTH UP — Backend API Server
+// GROWTH UP — Backend API Server (SECURED)
 // ═══════════════════════════════════════════════════
 const express = require("express");
 const cors = require("cors");
@@ -7,18 +7,146 @@ const fs = require("fs");
 const path = require("path");
 const bcrypt = require("bcryptjs");
 const { v4: uuid } = require("uuid");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
+const jwt = require("jsonwebtoken");
 
 const app = express();
 const PORT = process.env.PORT || 3001;
 const DB_PATH = path.join(__dirname, "db.json");
 
 // ═══════════════════════════════════════════════════
-// DEV ACCOUNT — Senin özel hesabın
+// SECURITY CONFIG
 // ═══════════════════════════════════════════════════
-const DEV_EMAIL = "kowaru@growthup.dev"; // Bu emaille kayıt ol
+const JWT_SECRET = process.env.JWT_SECRET || "growthup_" + uuid().replace(/-/g, "").slice(0, 32);
+const DEV_EMAIL = "kowaru@growthup.dev";
 
-app.use(cors());
-app.use(express.json());
+// Sadece kendi frontend'ine izin ver
+const ALLOWED_ORIGINS = [
+  "http://localhost:5173",
+  "http://localhost:3000",
+  "https://growth-up-phi.vercel.app",
+  // İleride domain alınca buraya ekle:
+  // "https://growthup.app",
+];
+
+app.use(cors({
+  origin: function (origin, callback) {
+    if (!origin || ALLOWED_ORIGINS.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error("CORS: Erişim engellendi"));
+    }
+  },
+  credentials: true,
+}));
+
+// Güvenlik header'ları (XSS, clickjacking, sniffing koruması)
+app.use(helmet());
+
+// Body boyutu limiti (büyük payload saldırılarını engeller)
+app.use(express.json({ limit: "100kb" }));
+
+// ═══════════════════════════════════════════════════
+// RATE LIMITING (spam ve brute force koruması)
+// ═══════════════════════════════════════════════════
+
+// Genel limit: dakikada 100 istek
+const generalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 100,
+  message: { error: "Çok fazla istek! 1 dakika bekle." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Giriş/Kayıt: 15 dakikada 10 deneme (brute force koruması)
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: { error: "Çok fazla giriş denemesi! 15 dakika bekle." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Antrenman: dakikada 5 (spam koruması)
+const workoutLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 5,
+  message: { error: "Çok hızlı antrenman yapıyorsun! 1 dakika bekle." },
+});
+
+// Boss spawn: saatte 3
+const bossLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 3,
+  message: { error: "Boss spawn limiti! 1 saat bekle." },
+});
+
+app.use("/api/", generalLimiter);
+app.use("/api/auth/", authLimiter);
+app.use("/api/workout/complete", workoutLimiter);
+app.use("/api/boss/spawn", bossLimiter);
+
+// ═══════════════════════════════════════════════════
+// JWT TOKEN SİSTEMİ
+// ═══════════════════════════════════════════════════
+function generateToken(user) {
+  return jwt.sign(
+    { id: user.id, email: user.email, isDev: user.isDev || false },
+    JWT_SECRET,
+    { expiresIn: "7d" }
+  );
+}
+
+function authMiddleware(req, res, next) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ error: "Giriş yapman gerekiyor" });
+  }
+  try {
+    const token = authHeader.split(" ")[1];
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = decoded;
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: "Oturum süresi dolmuş, tekrar giriş yap" });
+  }
+}
+
+function devMiddleware(req, res, next) {
+  authMiddleware(req, res, () => {
+    if (!req.user.isDev) {
+      return res.status(403).json({ error: "Dev erişimi gerekli" });
+    }
+    next();
+  });
+}
+
+// ═══════════════════════════════════════════════════
+// INPUT VALIDATION
+// ═══════════════════════════════════════════════════
+function sanitize(str) {
+  if (typeof str !== "string") return str;
+  return str.replace(/[<>'"`;(){}]/g, "").trim().slice(0, 200);
+}
+
+function validateEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function validateNumber(val, min = 0, max = 99999) {
+  const num = Number(val);
+  return !isNaN(num) && num >= min && num <= max;
+}
+
+// Şüpheli aktivite loglama
+const suspiciousLog = [];
+function logSuspicious(ip, reason) {
+  suspiciousLog.push({ ip, reason, time: new Date().toISOString() });
+  if (suspiciousLog.length > 1000) suspiciousLog.shift();
+  console.warn(`⚠️ ŞÜPHELİ: ${ip} — ${reason}`);
+}
 
 // ═══════════════════════════════════════════════════
 // DATABASE HELPERS
@@ -63,27 +191,46 @@ const CLASSES = { kas: "Berserker", yag: "Assassin", guc: "Tank" };
 app.post("/api/auth/register", async (req, res) => {
   try {
     const { email, password, name, age, weight, height, goal } = req.body;
+    
+    // Validation
     if (!email || !password || !name) {
       return res.status(400).json({ error: "Email, şifre ve isim gerekli" });
     }
+    if (!validateEmail(email)) {
+      logSuspicious(req.ip, "Geçersiz email formatı: " + email);
+      return res.status(400).json({ error: "Geçersiz email" });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ error: "Şifre en az 6 karakter olmalı" });
+    }
+    if (password.length > 100) {
+      logSuspicious(req.ip, "Çok uzun şifre denemesi");
+      return res.status(400).json({ error: "Şifre çok uzun" });
+    }
+    if (!validateNumber(age, 10, 100) || !validateNumber(weight, 20, 300) || !validateNumber(height, 100, 250)) {
+      return res.status(400).json({ error: "Geçersiz yaş, kilo veya boy" });
+    }
+
+    const cleanName = sanitize(name).slice(0, 30);
+    const cleanEmail = sanitize(email).toLowerCase();
 
     const db = readDB();
-    const exists = db.users.find((u) => u.email === email);
+    const exists = db.users.find((u) => u.email === cleanEmail);
     if (exists) {
       return res.status(400).json({ error: "Bu email zaten kayıtlı" });
     }
 
-    const hashed = await bcrypt.hash(password, 10);
-    const isDev = email === DEV_EMAIL;
+    const hashed = await bcrypt.hash(password, 12);
+    const isDev = cleanEmail === DEV_EMAIL;
     const user = {
       id: uuid(),
-      email,
+      email: cleanEmail,
       password: hashed,
-      name,
+      name: cleanName,
       age: Number(age) || 25,
       weight: Number(weight) || 70,
       height: Number(height) || 175,
-      goal: goal || "kas",
+      goal: ["kas","yag","guc"].includes(goal) ? goal : "kas",
       class: CLASSES[goal] || "Berserker",
       profXP: 0,
       muscleXP: { chest: 0, back: 0, shoulders: 0, biceps: 0, triceps: 0, legs: 0, abs: 0, forearms: 0 },
@@ -101,10 +248,11 @@ app.post("/api/auth/register", async (req, res) => {
     db.users.push(user);
     writeDB(db);
 
+    const token = generateToken(user);
     const { password: _, ...safeUser } = user;
-    res.json({ user: safeUser });
+    res.json({ user: safeUser, token });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Sunucu hatası" });
   }
 });
 
@@ -112,12 +260,21 @@ app.post("/api/auth/register", async (req, res) => {
 app.post("/api/auth/login", async (req, res) => {
   try {
     const { email, password } = req.body;
+    if (!email || !password) return res.status(400).json({ error: "Email ve şifre gerekli" });
+    
+    const cleanEmail = sanitize(email).toLowerCase();
     const db = readDB();
-    const user = db.users.find((u) => u.email === email);
-    if (!user) return res.status(401).json({ error: "Kullanıcı bulunamadı" });
+    const user = db.users.find((u) => u.email === cleanEmail);
+    if (!user) {
+      logSuspicious(req.ip, "Var olmayan email ile giriş: " + cleanEmail);
+      return res.status(401).json({ error: "Email veya şifre hatalı" });
+    }
 
     const valid = await bcrypt.compare(password, user.password);
-    if (!valid) return res.status(401).json({ error: "Yanlış şifre" });
+    if (!valid) {
+      logSuspicious(req.ip, "Yanlış şifre: " + cleanEmail);
+      return res.status(401).json({ error: "Email veya şifre hatalı" });
+    }
 
     // Streak kontrolü
     if (user.lastWorkoutDate) {
@@ -130,19 +287,21 @@ app.post("/api/auth/login", async (req, res) => {
       }
     }
 
+    const token = generateToken(user);
     const { password: _, ...safeUser } = user;
-    res.json({ user: safeUser });
+    res.json({ user: safeUser, token });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Sunucu hatası" });
   }
 });
 
 // ═══════════════════════════════════════════════════
-// USER ENDPOINTS
+// USER ENDPOINTS (korumalı)
 // ═══════════════════════════════════════════════════
 
 // Profil getir
-app.get("/api/user/:id", (req, res) => {
+app.get("/api/user/:id", authMiddleware, (req, res) => {
+  if (req.user.id !== req.params.id) return res.status(403).json({ error: "Erişim engellendi" });
   const db = readDB();
   const user = db.users.find((u) => u.id === req.params.id);
   if (!user) return res.status(404).json({ error: "Kullanıcı bulunamadı" });
@@ -151,7 +310,7 @@ app.get("/api/user/:id", (req, res) => {
 });
 
 // Profil güncelle
-app.put("/api/user/:id", (req, res) => {
+app.put("/api/user/:id", authMiddleware, (req, res) => {
   const db = readDB();
   const idx = db.users.findIndex((u) => u.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: "Kullanıcı bulunamadı" });
@@ -172,7 +331,7 @@ app.put("/api/user/:id", (req, res) => {
 // ═══════════════════════════════════════════════════
 
 // Antrenman tamamla
-app.post("/api/workout/complete", (req, res) => {
+app.post("/api/workout/complete", authMiddleware, (req, res) => {
   try {
     const { userId, muscles, cardio, exercises, cardioLogs } = req.body;
     const db = readDB();
@@ -544,7 +703,7 @@ app.post("/api/boss/spawn", (req, res) => {
 // ═══════════════════════════════════════════════════
 
 // Yiyecek ekle
-app.post("/api/food/log", (req, res) => {
+app.post("/api/food/log", authMiddleware, (req, res) => {
   const { userId, item } = req.body;
   const db = readDB();
   const today = new Date().toISOString().split("T")[0];
@@ -576,7 +735,7 @@ app.get("/api/food/log/:userId", (req, res) => {
 });
 
 // Yiyecek güncelle (qty değiştir)
-app.put("/api/food/log/:userId/:itemId", (req, res) => {
+app.put("/api/food/log/:userId/:itemId", authMiddleware, (req, res) => {
   const db = readDB();
   const today = new Date().toISOString().split("T")[0];
   const dayLog = db.food_logs.find((l) => l.userId === req.params.userId && l.date === today);
@@ -591,7 +750,7 @@ app.put("/api/food/log/:userId/:itemId", (req, res) => {
 });
 
 // Yiyecek sil
-app.delete("/api/food/log/:userId/:itemId", (req, res) => {
+app.delete("/api/food/log/:userId/:itemId", authMiddleware, (req, res) => {
   const db = readDB();
   const today = new Date().toISOString().split("T")[0];
   const dayLog = db.food_logs.find((l) => l.userId === req.params.userId && l.date === today);
@@ -651,21 +810,11 @@ app.get("/api/stats/:userId", (req, res) => {
 });
 
 // ═══════════════════════════════════════════════════
-// DEV / ADMIN ENDPOINTS (sadece dev hesap kullanabilir)
+// DEV / ADMIN ENDPOINTS (sadece dev hesap kullanabilir — JWT ile korumalı)
 // ═══════════════════════════════════════════════════
 
-// Dev kontrolü middleware
-function devOnly(req, res, next) {
-  const devId = req.headers["x-dev-id"] || req.query.devId;
-  if (!devId) return res.status(403).json({ error: "Dev erişimi gerekli" });
-  const db = readDB();
-  const user = db.users.find((u) => u.id === devId && u.isDev);
-  if (!user) return res.status(403).json({ error: "Dev hesabı değil" });
-  next();
-}
-
 // Kendine XP ekle
-app.post("/api/dev/give-xp", devOnly, (req, res) => {
+app.post("/api/dev/give-xp", devMiddleware, (req, res) => {
   const { userId, xp, muscle } = req.body;
   const db = readDB();
   const user = db.users.find((u) => u.id === userId);
@@ -681,7 +830,7 @@ app.post("/api/dev/give-xp", devOnly, (req, res) => {
 });
 
 // Başarım aç
-app.post("/api/dev/unlock-achievement", devOnly, (req, res) => {
+app.post("/api/dev/unlock-achievement", devMiddleware, (req, res) => {
   const { userId, achievementId } = req.body;
   const db = readDB();
   const user = db.users.find((u) => u.id === userId);
@@ -698,7 +847,7 @@ app.post("/api/dev/unlock-achievement", devOnly, (req, res) => {
 });
 
 // Streak ayarla
-app.post("/api/dev/set-streak", devOnly, (req, res) => {
+app.post("/api/dev/set-streak", devMiddleware, (req, res) => {
   const { userId, streak } = req.body;
   const db = readDB();
   const user = db.users.find((u) => u.id === userId);
@@ -711,7 +860,7 @@ app.post("/api/dev/set-streak", devOnly, (req, res) => {
 });
 
 // Boss spawn (dev versiyonu — istediğin boss'u çıkar)
-app.post("/api/dev/spawn-boss", devOnly, (req, res) => {
+app.post("/api/dev/spawn-boss", devMiddleware, (req, res) => {
   const { bossId, duration } = req.body;
   const db = readDB();
 
@@ -752,7 +901,7 @@ app.post("/api/dev/spawn-boss", devOnly, (req, res) => {
 });
 
 // Boss'u instant öldür (test için)
-app.post("/api/dev/kill-boss", devOnly, (req, res) => {
+app.post("/api/dev/kill-boss", devMiddleware, (req, res) => {
   const db = readDB();
   const active = db.boss_events.find((e) => !e.isDefeated && new Date(e.endsAt) > new Date());
   if (!active) return res.json({ message: "Aktif boss yok" });
@@ -765,7 +914,7 @@ app.post("/api/dev/kill-boss", devOnly, (req, res) => {
 });
 
 // Kullanıcıyı premium yap
-app.post("/api/dev/set-premium", devOnly, (req, res) => {
+app.post("/api/dev/set-premium", devMiddleware, (req, res) => {
   const { userId, months } = req.body;
   const db = readDB();
   const user = db.users.find((u) => u.id === userId);
@@ -779,7 +928,7 @@ app.post("/api/dev/set-premium", devOnly, (req, res) => {
 });
 
 // Tüm kullanıcıları listele
-app.get("/api/dev/users", devOnly, (req, res) => {
+app.get("/api/dev/users", devMiddleware, (req, res) => {
   const db = readDB();
   const users = db.users.map((u) => ({
     id: u.id, name: u.name, email: u.email, class: u.class,
@@ -789,7 +938,7 @@ app.get("/api/dev/users", devOnly, (req, res) => {
 });
 
 // Veritabanını sıfırla (DİKKAT!)
-app.post("/api/dev/reset-db", devOnly, (req, res) => {
+app.post("/api/dev/reset-db", devMiddleware, (req, res) => {
   const { confirm } = req.body;
   if (confirm !== "RESET") return res.status(400).json({ error: "Body'de confirm: 'RESET' gönder" });
 
